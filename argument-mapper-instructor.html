@@ -1,0 +1,1665 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Argument Mapper — Instructor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #f1f5f9; }
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .claim-row:hover { background: #f0f9ff !important; }
+    .claim-row-unsel:hover { background: #f8fafc !important; }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useRef, useEffect, useCallback } = React;
+
+// ── Constants ─────────────────────────────────────────────────────────────
+const NODE_W = 216;
+const NODE_H = 76;
+const PAD    = 16;
+
+const EDGE_KINDS = {
+  supports: { label: "Supports",   stroke: "#1e293b", dash: "none", arrowFill: "#1e293b" },
+  objects:  { label: "Objects to", stroke: "#dc2626", dash: "7,4",  arrowFill: "#dc2626" },
+};
+
+const MODELS = [
+  { id: "claude-haiku-4-5-20251001",  label: "Haiku 4.5 — fast"       },
+  { id: "claude-sonnet-4-6", label: "Sonnet 4.6 — thorough" },
+];
+
+function deriveRole(nodeId, edges) {
+  const hasOut = edges.some(e => e.sources.includes(nodeId));
+  const hasIn  = edges.some(e => e.target === nodeId);
+  if (hasOut && !hasIn)  return "Premise";
+  if (hasIn  && !hasOut) return "Conclusion";
+  if (hasIn  &&  hasOut) return "Subconclusion";
+  return null;
+}
+
+let _id = 1;
+const uid = () => `n${_id++}`;
+
+// ── Geometry ──────────────────────────────────────────────────────────────
+function nodeCenter(node) {
+  return { x: node.x + NODE_W / 2, y: node.y + NODE_H / 2 };
+}
+
+function rectEdgePoint(node, tx, ty) {
+  const cx = node.x + NODE_W / 2, cy = node.y + NODE_H / 2;
+  const dx = tx - cx, dy = ty - cy;
+  if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) return { x: cx, y: cy };
+  const scale = Math.min(
+    dx !== 0 ? (NODE_W / 2 + 8) / Math.abs(dx) : Infinity,
+    dy !== 0 ? (NODE_H / 2 + 8) / Math.abs(dy) : Infinity
+  );
+  return { x: cx + dx * scale, y: cy + dy * scale };
+}
+
+function groupBBox(nodeIds, nodes) {
+  const ns = nodeIds.map(id => nodes.find(n => n.id === id)).filter(Boolean);
+  if (!ns.length) return null;
+  const minX = Math.min(...ns.map(n => n.x)) - PAD;
+  const minY = Math.min(...ns.map(n => n.y)) - PAD;
+  const maxX = Math.max(...ns.map(n => n.x + NODE_W)) + PAD;
+  const maxY = Math.max(...ns.map(n => n.y + NODE_H)) + PAD;
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+
+// ── SVG Edges ─────────────────────────────────────────────────────────────
+function EdgeSVG({ edge, nodes, selected, onClick }) {
+  const cfg     = EDGE_KINDS[edge.kind] || EDGE_KINDS.supports;
+  const color   = selected ? "#f59e0b" : cfg.stroke;
+  const dash    = selected ? "none"    : cfg.dash;
+  const markerId = `arr-${edge.kind}${selected ? "-sel" : ""}`;
+
+  if (edge.sources.length === 1) {
+    const src = nodes.find(n => n.id === edge.sources[0]);
+    const tgt = nodes.find(n => n.id === edge.target);
+    if (!src || !tgt) return null;
+    const tc    = nodeCenter(tgt), sc = nodeCenter(src);
+    const start = rectEdgePoint(src, tc.x, tc.y);
+    const end   = rectEdgePoint(tgt, sc.x, sc.y);
+    const mx    = (start.x + end.x) / 2, my = (start.y + end.y) / 2;
+    return (
+      <g onClick={onClick} style={{ cursor: "pointer" }}>
+        <line x1={start.x} y1={start.y} x2={end.x} y2={end.y} stroke="transparent" strokeWidth={14} />
+        <line x1={start.x} y1={start.y} x2={end.x} y2={end.y}
+          stroke={color} strokeWidth={selected ? 2.5 : 1.8}
+          strokeDasharray={dash} markerEnd={`url(#${markerId})`} />
+        {edge.kind === "objects" && (
+          <text x={mx} y={my - 8} textAnchor="middle" fill={color} fontSize={10}
+            fontFamily="'DM Mono', monospace" style={{ pointerEvents: "none", userSelect: "none" }}>
+            objects to
+          </text>
+        )}
+      </g>
+    );
+  }
+
+  // Linked (group) edge
+  const bbox = groupBBox(edge.sources, nodes);
+  const tgt  = nodes.find(n => n.id === edge.target);
+  if (!bbox || !tgt) return null;
+  const { x: bx, y: by, w: bw, h: bh } = bbox;
+
+  // Determine whether conclusion is above or below the group bbox,
+  // so the bracket opens toward the premises and the arrow goes the right way.
+  const tgtCenterY  = tgt.y + NODE_H / 2;
+  const bboxCenterY = by + bh / 2;
+  const fromTop = tgtCenterY <= bboxCenterY; // conclusion is above (or at same level)
+
+  const ax  = bx + bw / 2;
+  const ay_bracket = fromTop ? by : by + bh;
+  const end = rectEdgePoint(tgt, ax, ay_bracket);
+  // Guarantee the connector stem is long enough to render the arrowhead.
+  // When premises are placed very close below a subconclusion, ay_bracket can
+  // coincide with end, collapsing the line to zero length (no visible arrow).
+  const MIN_STEM = 34;
+  const ay = fromTop
+    ? Math.max(ay_bracket, end.y + MIN_STEM)
+    : Math.min(ay_bracket, end.y - MIN_STEM);
+  const rx = 10, armH = bh * 0.4;
+
+  // Bracket opens downward when conclusion is above, upward when conclusion is below
+  const bracketPath = fromTop ? [
+    `M ${bx} ${by + armH}`,
+    `L ${bx} ${by + rx}`,
+    `Q ${bx} ${by} ${bx + rx} ${by}`,
+    `L ${bx + bw - rx} ${by}`,
+    `Q ${bx + bw} ${by} ${bx + bw} ${by + rx}`,
+    `L ${bx + bw} ${by + armH}`,
+  ].join(" ") : [
+    `M ${bx} ${by + bh - armH}`,
+    `L ${bx} ${by + bh - rx}`,
+    `Q ${bx} ${by + bh} ${bx + rx} ${by + bh}`,
+    `L ${bx + bw - rx} ${by + bh}`,
+    `Q ${bx + bw} ${by + bh} ${bx + bw} ${by + bh - rx}`,
+    `L ${bx + bw} ${by + bh - armH}`,
+  ].join(" ");
+  return (
+    <g onClick={onClick} style={{ cursor: "pointer" }}>
+      <path d={bracketPath} fill="none" stroke={color}
+        strokeWidth={selected ? 2.5 : 1.8} strokeLinecap="round"
+        strokeDasharray={dash === "none" ? "" : dash} />
+      <line x1={ax} y1={ay} x2={end.x} y2={end.y} stroke="transparent" strokeWidth={14} />
+      <line x1={ax} y1={ay} x2={end.x} y2={end.y}
+        stroke={color} strokeWidth={selected ? 2.5 : 1.8}
+        strokeDasharray={dash} markerEnd={`url(#${markerId})`} />
+    </g>
+  );
+}
+
+// ── Node Card ─────────────────────────────────────────────────────────────
+function NodeCard({ node, role, selected, inGroup, isTarget, onMouseDown, onClick, onEdit }) {
+  const [editing,  setEditing]  = useState(false);
+  const [editText, setEditText] = useState(node.text);
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    if (editing && inputRef.current) {
+      inputRef.current.focus();
+      inputRef.current.select();
+    }
+  }, [editing]);
+
+  const startEdit = e => {
+    e.stopPropagation();
+    setEditText(node.text);
+    setEditing(true);
+  };
+
+  const commitEdit = () => {
+    if (editText.trim()) onEdit(editText.trim());
+    setEditing(false);
+  };
+
+  // Auto-scale font: shorter claims get a larger, more readable size
+  const textLen  = node.text.length;
+  const textSize = textLen <= 45 ? 14 : textLen <= 80 ? 13 : textLen <= 120 ? 12 : 11;
+
+  const borderColor = selected  ? "#f59e0b"
+                    : inGroup   ? "#0ea5e9"
+                    : isTarget  ? "#a855f7"
+                    :             "#d1d5db";
+
+  const shadow = selected  ? "0 0 0 3px rgba(245,158,11,0.22), 0 4px 16px rgba(0,0,0,0.11)"
+               : inGroup   ? "0 0 0 3px rgba(14,165,233,0.18), 0 4px 14px rgba(0,0,0,0.08)"
+               : isTarget  ? "0 0 0 3px rgba(168,85,247,0.18), 0 4px 14px rgba(0,0,0,0.08)"
+               :              "0 2px 10px rgba(0,0,0,0.055)";
+
+  return (
+    <div
+      onMouseDown={editing ? undefined : onMouseDown}
+      onClick={editing ? undefined : onClick}
+      onDoubleClick={startEdit}
+      title="Double-click to edit"
+      style={{
+        position: "absolute", left: node.x, top: node.y,
+        width: NODE_W, minHeight: NODE_H,
+        background: "#fff", border: `1.5px solid ${borderColor}`,
+        borderRadius: 10, padding: "11px 14px",
+        cursor: editing ? "text" : "grab",
+        userSelect: "none", boxShadow: shadow,
+        transition: "box-shadow 0.12s, border-color 0.12s",
+        zIndex: selected || inGroup || isTarget ? 10 : 5,
+        boxSizing: "border-box",
+      }}
+    >
+      {role === "Conclusion" && (
+        <div style={{
+          fontSize: 8.5, fontWeight: 700, letterSpacing: "0.14em",
+          textTransform: "uppercase", color: "#94a3b8",
+          fontFamily: "'DM Mono', monospace", marginBottom: 5,
+        }}>Conclusion</div>
+      )}
+      {editing ? (
+        <textarea
+          ref={inputRef}
+          value={editText}
+          onChange={e => setEditText(e.target.value)}
+          onBlur={commitEdit}
+          onKeyDown={e => {
+            if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); commitEdit(); }
+            if (e.key === "Escape") { setEditing(false); setEditText(node.text); }
+          }}
+          onClick={e => e.stopPropagation()}
+          rows={3}
+          style={{
+            width: "100%", background: "transparent", border: "none",
+            outline: "none", resize: "none", padding: 0,
+            fontSize: textSize, color: "#0f172a",
+            fontFamily: "'Crimson Pro', Georgia, serif",
+            lineHeight: 1.45, userSelect: "text",
+          }}
+        />
+      ) : (
+        <div style={{
+          fontSize: textSize, color: "#0f172a",
+          lineHeight: 1.45, fontFamily: "'Crimson Pro', Georgia, serif",
+        }}>
+          {node.text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Parse Passage Panel ───────────────────────────────────────────────────
+function ParsePassagePanel({ onAddClaims }) {
+  const [open,     setOpen]    = useState(true);
+  const [apiKey,   setApiKey]  = useState(() => { try { return localStorage.getItem("am_apikey") || ""; } catch { return ""; } });
+  const [showKey,  setShowKey] = useState(false);
+  const [model,    setModel]   = useState("claude-haiku-4-5-20251001");
+  const [passage,  setPassage] = useState("");
+  const [loading,  setLoading] = useState(false);
+  const [error,    setError]   = useState("");
+  const [claims,   setClaims]  = useState([]); // [{text, selected}]
+
+  const saveKey = v => {
+    setApiKey(v);
+    try { localStorage.setItem("am_apikey", v); } catch {}
+  };
+
+  const extract = async () => {
+    const trimmedPassage = passage.trim();
+    const trimmedKey     = apiKey.trim();
+    if (!trimmedPassage) { setError("Paste a passage first."); return; }
+    if (!trimmedKey)     { setError("Enter your Anthropic API key."); return; }
+    setError("");
+    setLoading(true);
+    setClaims([]);
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "Content-Type":   "application/json",
+          "x-api-key":      trimmedKey,
+          "anthropic-version": "2023-06-01",
+          "anthropic-dangerous-direct-browser-access": "true",
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 1024,
+          messages: [{
+            role: "user",
+            content:
+`You are an argument analysis assistant. Extract every distinct claim, premise, and conclusion from the passage below.
+
+Rules:
+- Each claim must express EXACTLY ONE proposition — split compound claims aggressively.
+- If a sentence lists multiple reasons, each reason is a separate claim.
+- If a sentence has a "because" or "since" clause, the reason and the conclusion are separate claims.
+- If a sentence uses "and" to join distinct ideas, split them into separate claims.
+- Each claim must be a complete, self-contained sentence (add a subject if needed after splitting).
+- Express each claim precisely in your own words.
+- Order premises before conclusions where possible.
+- Include implicit premises only if clearly required.
+- Strip attribution phrases — do NOT include "some argue that", "critics claim", "according to X", etc. State the claim directly as a proposition, not as a report of what someone said.
+
+Return ONLY a JSON array of strings. No markdown, no explanation, no wrapper text.
+Example: ["First claim.", "Second claim.", "Third claim."]
+
+Passage:
+${trimmedPassage}`
+          }]
+        }),
+      });
+
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body?.error?.message || `API error ${res.status}`);
+      }
+
+      const data  = await res.json();
+      const text  = data?.content?.[0]?.text || "";
+      const match = text.match(/\[[\s\S]*?\]/);
+      if (!match) throw new Error("Couldn't parse the response — try again.");
+      const parsed = JSON.parse(match[0]);
+      if (!Array.isArray(parsed)) throw new Error("Unexpected response format.");
+      setClaims(parsed.filter(Boolean).map(t => ({ text: String(t).trim(), selected: true })));
+    } catch (err) {
+      setError(err.message || "Something went wrong.");
+    }
+    setLoading(false);
+  };
+
+  const toggle = i =>
+    setClaims(prev => prev.map((c, idx) => idx === i ? { ...c, selected: !c.selected } : c));
+
+  const allSel  = claims.length > 0 && claims.every(c => c.selected);
+  const selCount = claims.filter(c => c.selected).length;
+
+  const addSelected = () => {
+    const texts = claims.filter(c => c.selected && c.text).map(c => c.text);
+    if (!texts.length) return;
+    onAddClaims(texts);
+    setClaims([]);
+    setPassage("");
+  };
+
+  return (
+    <div style={{
+      borderRadius: 10, border: "1.5px solid #bfdbfe",
+      background: "#eff6ff", padding: "11px 12px",
+    }}>
+      {/* Header */}
+      <div
+        onClick={() => setOpen(o => !o)}
+        style={{
+          display: "flex", alignItems: "center", justifyContent: "space-between",
+          cursor: "pointer", userSelect: "none",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span style={{
+            background: "#3b82f6", color: "#fff", borderRadius: 4,
+            padding: "1px 5px", fontSize: 8, fontWeight: 700,
+            letterSpacing: "0.1em", fontFamily: "'DM Mono', monospace",
+          }}>INSTRUCTOR</span>
+          <span style={{
+            fontSize: 9, fontWeight: 700, letterSpacing: "0.12em",
+            textTransform: "uppercase", color: "#60a5fa",
+            fontFamily: "'DM Mono', monospace",
+          }}>Parse Passage</span>
+        </div>
+        <span style={{ fontSize: 10, color: "#93c5fd" }}>{open ? "▲" : "▼"}</span>
+      </div>
+
+      {open && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 9, marginTop: 11 }}>
+
+          {/* API Key */}
+          <div>
+            <div style={{
+              fontSize: 9.5, color: "#3b82f6", fontFamily: "'DM Mono', monospace",
+              marginBottom: 4, fontWeight: 600,
+            }}>API Key
+              <span style={{ color: "#93c5fd", fontWeight: 400, marginLeft: 5 }}>
+                (saved in browser)
+              </span>
+            </div>
+            <div style={{ display: "flex", gap: 5 }}>
+              <input
+                type={showKey ? "text" : "password"}
+                value={apiKey}
+                onChange={e => saveKey(e.target.value)}
+                placeholder="sk-ant-api03-…"
+                spellCheck={false}
+                style={{
+                  flex: 1, padding: "5px 8px", borderRadius: 6,
+                  border: "1.5px solid #bfdbfe", background: "#fff",
+                  fontFamily: "'DM Mono', monospace", fontSize: 11,
+                  color: "#0f172a", outline: "none",
+                }}
+              />
+              <button
+                onClick={() => setShowKey(s => !s)}
+                title={showKey ? "Hide" : "Show"}
+                style={{
+                  padding: "0 8px", borderRadius: 6, border: "1.5px solid #bfdbfe",
+                  background: "#fff", cursor: "pointer", fontSize: 13, color: "#64748b",
+                  lineHeight: 1,
+                }}
+              >{showKey ? "🙈" : "👁"}</button>
+            </div>
+          </div>
+
+          {/* Model */}
+          <div>
+            <div style={{
+              fontSize: 9.5, color: "#3b82f6", fontFamily: "'DM Mono', monospace",
+              marginBottom: 4, fontWeight: 600,
+            }}>Model</div>
+            <select
+              value={model}
+              onChange={e => setModel(e.target.value)}
+              style={{
+                width: "100%", padding: "5px 8px", borderRadius: 6,
+                border: "1.5px solid #bfdbfe", background: "#fff",
+                fontFamily: "'DM Sans', sans-serif", fontSize: 12,
+                color: "#0f172a", outline: "none", cursor: "pointer",
+              }}
+            >
+              {MODELS.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+            </select>
+          </div>
+
+          {/* Passage */}
+          <div>
+            <div style={{
+              fontSize: 9.5, color: "#3b82f6", fontFamily: "'DM Mono', monospace",
+              marginBottom: 4, fontWeight: 600,
+            }}>Passage</div>
+            <textarea
+              value={passage}
+              onChange={e => setPassage(e.target.value)}
+              placeholder="Paste a paragraph or argument here…"
+              rows={5}
+              style={{
+                width: "100%", padding: "8px 9px", borderRadius: 7,
+                border: "1.5px solid #bfdbfe", background: "#fff",
+                fontFamily: "'Crimson Pro', Georgia, serif", fontSize: 13.5,
+                color: "#0f172a", resize: "vertical", outline: "none",
+                lineHeight: 1.5, boxSizing: "border-box",
+              }}
+            />
+          </div>
+
+          {/* Extract button */}
+          <button
+            onClick={extract}
+            disabled={loading}
+            style={{
+              width: "100%", padding: "8px", borderRadius: 7, border: "none",
+              background: loading ? "#93c5fd" : "#3b82f6",
+              color: "#fff", fontFamily: "'DM Sans', sans-serif",
+              fontSize: 12.5, fontWeight: 600,
+              cursor: loading ? "wait" : "pointer",
+              display: "flex", alignItems: "center", justifyContent: "center", gap: 7,
+            }}
+          >
+            {loading ? (
+              <>
+                <span style={{
+                  display: "inline-block", width: 11, height: 11,
+                  border: "2px solid rgba(255,255,255,0.35)",
+                  borderTopColor: "#fff", borderRadius: "50%",
+                  animation: "spin 0.75s linear infinite",
+                }} />
+                Extracting…
+              </>
+            ) : "✦ Extract Claims"}
+          </button>
+
+          {/* Error */}
+          {error && (
+            <div style={{
+              padding: "7px 9px", borderRadius: 6, background: "#fef2f2",
+              border: "1px solid #fca5a5", fontSize: 11.5,
+              color: "#dc2626", fontFamily: "'DM Sans', sans-serif", lineHeight: 1.5,
+            }}>
+              {error}
+            </div>
+          )}
+
+          {/* Extracted claims list */}
+          {claims.length > 0 && (
+            <div>
+              <div style={{
+                display: "flex", alignItems: "center", justifyContent: "space-between",
+                fontSize: 9.5, color: "#3b82f6", fontFamily: "'DM Mono', monospace",
+                fontWeight: 600, marginBottom: 6,
+              }}>
+                <span>{selCount}/{claims.length} selected</span>
+                <span
+                  style={{ cursor: "pointer", color: "#93c5fd", fontWeight: 400 }}
+                  onClick={() => setClaims(prev => prev.map(c => ({ ...c, selected: !allSel })))}
+                >{allSel ? "deselect all" : "select all"}</span>
+              </div>
+
+              <div style={{
+                display: "flex", flexDirection: "column", gap: 4,
+                maxHeight: 220, overflowY: "auto",
+              }}>
+                {claims.map((c, i) => (
+                  <div
+                    key={i}
+                    className={c.selected ? "claim-row" : "claim-row-unsel"}
+                    onClick={() => toggle(i)}
+                    style={{
+                      display: "flex", alignItems: "flex-start", gap: 7,
+                      padding: "6px 8px", borderRadius: 7, cursor: "pointer",
+                      background: c.selected ? "#fff" : "#f8fafc",
+                      border: `1.5px solid ${c.selected ? "#bfdbfe" : "#e2e8f0"}`,
+                      transition: "all 0.1s",
+                    }}
+                  >
+                    <div style={{
+                      flexShrink: 0, width: 14, height: 14, borderRadius: 4,
+                      border: `2px solid ${c.selected ? "#3b82f6" : "#cbd5e1"}`,
+                      background: c.selected ? "#3b82f6" : "transparent",
+                      display: "flex", alignItems: "center", justifyContent: "center",
+                      marginTop: 2,
+                    }}>
+                      {c.selected && (
+                        <span style={{ color: "#fff", fontSize: 9, lineHeight: 1 }}>✓</span>
+                      )}
+                    </div>
+                    <span style={{
+                      fontSize: 12.5, lineHeight: 1.4,
+                      fontFamily: "'Crimson Pro', Georgia, serif",
+                      color: c.selected ? "#0f172a" : "#94a3b8",
+                    }}>
+                      {c.text}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                <button
+                  onClick={addSelected}
+                  disabled={selCount === 0}
+                  style={{
+                    flex: 1, padding: "8px", borderRadius: 7, border: "none",
+                    background: selCount > 0 ? "#0f172a" : "#e2e8f0",
+                    color: selCount > 0 ? "#fff" : "#94a3b8",
+                    fontFamily: "'DM Sans', sans-serif",
+                    fontSize: 12.5, fontWeight: 600,
+                    cursor: selCount > 0 ? "pointer" : "default",
+                  }}
+                >Add to Map →</button>
+                <button
+                  onClick={() => { setClaims([]); }}
+                  style={{
+                    padding: "8px 10px", borderRadius: 7,
+                    border: "1.5px solid #bfdbfe", background: "#fff",
+                    color: "#60a5fa", fontFamily: "'DM Sans', sans-serif",
+                    fontSize: 12, cursor: "pointer",
+                  }}
+                >Clear</button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Main App ──────────────────────────────────────────────────────────────
+function ArgumentMapper() {
+  const [nodes,        setNodes]        = useState([]);
+  const [edges,        setEdges]        = useState([]);
+  const [inputText,    setInputText]    = useState("");
+  const [mode,         setMode]         = useState("select");
+  const [edgeKind,     setEdgeKind]     = useState("supports");
+  const [pendingDelete,setPendingDelete]= useState(null);
+  const [connectSource,setConnectSource]= useState(null);
+  const [groupNodes,   setGroupNodes]   = useState([]);
+  const [selectedNode, setSelectedNode] = useState(null);
+  const [selectedEdge, setSelectedEdge] = useState(null);
+  const [exporting,    setExporting]    = useState(false);
+  const [pendingClearAll, setPendingClearAll] = useState(false);
+  const [selectedNodes,   setSelectedNodes]   = useState([]); // rubber-band multi-select
+  const [selBox,          setSelBox]          = useState(null); // { x,y,w,h } rubber-band rect
+  const [snapToGrid,      setSnapToGrid]      = useState(false);
+  const [canUndo,         setCanUndo]         = useState(false);
+
+  const dragging        = useRef(null);
+  const dragOff         = useRef({ x: 0, y: 0 });
+  const canvasRef       = useRef(null);
+  const textareaRef     = useRef(null);
+  const fileInputRef    = useRef(null);
+  const selBoxStart     = useRef(null);       // canvas-relative coords where drag began
+  const isSelBoxDragging= useRef(false);      // true while drawing rubber-band
+  const multiDragOffsets= useRef({});         // { nodeId: {x,y} } for group drag
+  const suppressNextCanvasClick = useRef(false); // prevent canvas click clearing selection after rubber-band
+  const nodesRef        = useRef(nodes);
+  useEffect(() => { nodesRef.current = nodes; }, [nodes]);
+  const snapToGridRef   = useRef(false);
+  useEffect(() => { snapToGridRef.current = snapToGrid; }, [snapToGrid]);
+  const historyRef        = useRef([]);
+  const dragStartSnapshot = useRef(null);
+  const dragMoved         = useRef(false);
+  const edgesRef          = useRef(edges);
+  useEffect(() => { edgesRef.current = edges; }, [edges]);
+
+  // ── History (undo) ─────────────────────────────────────────────────────
+  const pushHistory = useCallback((snapNodes, snapEdges) => {
+    historyRef.current = [...historyRef.current.slice(-49), { nodes: snapNodes, edges: snapEdges }];
+    setCanUndo(true);
+  }, []);
+
+  const undo = useCallback(() => {
+    if (!historyRef.current.length) return;
+    const snap = historyRef.current[historyRef.current.length - 1];
+    historyRef.current = historyRef.current.slice(0, -1);
+    setNodes(snap.nodes);
+    setEdges(snap.edges);
+    setSelectedNode(null);
+    setSelectedEdge(null);
+    setSelectedNodes([]);
+    setCanUndo(historyRef.current.length > 0);
+  }, []);
+
+  // Derived roles
+  const roleMap = {};
+  nodes.forEach(n => { roleMap[n.id] = deriveRole(n.id, edges); });
+
+  // ── Add single node ────────────────────────────────────────────────────
+  const addNode = () => {
+    if (!inputText.trim()) return;
+    const canvas = canvasRef.current;
+    const rect   = canvas ? canvas.getBoundingClientRect() : { width: 900, height: 600 };
+    const x = 60 + Math.random() * Math.max(rect.width  - NODE_W - 80,  200);
+    const y = 60 + Math.random() * Math.max(rect.height - NODE_H - 100, 200);
+    pushHistory(nodes, edges);
+    setNodes(prev => [...prev, { id: uid(), text: inputText.trim(), x, y }]);
+    setInputText("");
+    setModeClean("select");
+    if (textareaRef.current) textareaRef.current.focus();
+  };
+
+  // ── Add batch nodes from Parse Passage ────────────────────────────────
+  const addBatchNodes = useCallback((texts) => {
+    if (!texts.length) return;
+    const canvas  = canvasRef.current;
+    const rect    = canvas ? canvas.getBoundingClientRect() : { width: 900, height: 600 };
+    const cols    = Math.min(3, texts.length);
+    const gapX    = 22, gapY = 18;
+    const gridW   = cols * NODE_W + (cols - 1) * gapX;
+    const startX  = Math.max(40, (rect.width - gridW) / 2);
+
+    // Place below existing nodes
+    const startY = nodes.length > 0
+      ? Math.max(...nodes.map(n => n.y + NODE_H)) + 50
+      : 60;
+
+    const newNodes = texts.map((text, i) => ({
+      id:   uid(),
+      text,
+      x:    startX + (i % cols) * (NODE_W + gapX),
+      y:    startY + Math.floor(i / cols) * (NODE_H + gapY),
+    }));
+    pushHistory(nodesRef.current, edgesRef.current);
+    setNodes(prev => [...prev, ...newNodes]);
+    setModeClean("select");
+  }, [nodes, pushHistory]);
+
+  // ── Edit node text (double-click) ──────────────────────────────────────
+  const editNode = useCallback((nodeId, newText) => {
+    setNodes(prev => prev.map(n => n.id === nodeId ? { ...n, text: newText } : n));
+  }, []);
+
+  // ── Drag ──────────────────────────────────────────────────────────────
+  const handleNodeMouseDown = useCallback((e, nodeId) => {
+    if (mode !== "select") return;
+    e.stopPropagation();
+    const node = nodes.find(n => n.id === nodeId);
+    if (!node) return;
+    dragging.current = nodeId;
+    dragOff.current  = { x: e.clientX - node.x, y: e.clientY - node.y };
+    dragStartSnapshot.current = { nodes: nodesRef.current, edges: edgesRef.current };
+    dragMoved.current = false;
+    if (selectedNodes.includes(nodeId) && selectedNodes.length > 1) {
+      // Group drag: record per-node offset for every selected node
+      const offsets = {};
+      nodes.filter(n => selectedNodes.includes(n.id)).forEach(n => {
+        offsets[n.id] = { x: e.clientX - n.x, y: e.clientY - n.y };
+      });
+      multiDragOffsets.current = offsets;
+    } else {
+      multiDragOffsets.current = {};
+      // Clicking outside the current multi-selection clears it
+      if (!selectedNodes.includes(nodeId)) setSelectedNodes([]);
+    }
+  }, [mode, nodes, selectedNodes]);
+
+  const handleMouseMove = useCallback((e) => {
+    // Rubber-band update
+    if (isSelBoxDragging.current && selBoxStart.current) {
+      const rect = canvasRef.current?.getBoundingClientRect();
+      if (rect) {
+        const cx = e.clientX - rect.left;
+        const cy = e.clientY - rect.top;
+        const sx = selBoxStart.current.x;
+        const sy = selBoxStart.current.y;
+        setSelBox({
+          x: Math.min(cx, sx), y: Math.min(cy, sy),
+          w: Math.abs(cx - sx), h: Math.abs(cy - sy),
+        });
+      }
+      return;
+    }
+    if (!dragging.current) return;
+    dragMoved.current = true;
+    const snp = v => snapToGridRef.current ? Math.round(v / 28) * 28 : v;
+    const offsets = multiDragOffsets.current;
+    if (Object.keys(offsets).length > 0) {
+      // Group drag
+      setNodes(prev => prev.map(n =>
+        offsets[n.id]
+          ? { ...n, x: snp(e.clientX - offsets[n.id].x), y: snp(e.clientY - offsets[n.id].y) }
+          : n
+      ));
+    } else {
+      setNodes(prev => prev.map(n =>
+        n.id === dragging.current
+          ? { ...n, x: snp(e.clientX - dragOff.current.x), y: snp(e.clientY - dragOff.current.y) }
+          : n
+      ));
+    }
+  }, []);
+
+  const handleMouseUp = useCallback(() => {
+    if (isSelBoxDragging.current) {
+      isSelBoxDragging.current = false;
+      selBoxStart.current = null;
+      setSelBox(prev => {
+        if (prev && (prev.w > 4 || prev.h > 4)) {
+          // Hit-test nodes against the rubber-band rect
+          const matched = nodesRef.current.filter(n =>
+            n.x < prev.x + prev.w && n.x + NODE_W > prev.x &&
+            n.y < prev.y + prev.h && n.y + NODE_H > prev.y
+          );
+          if (matched.length > 0) {
+            setSelectedNodes(matched.map(n => n.id));
+            suppressNextCanvasClick.current = true; // don't let the click clear the selection
+          }
+        }
+        return null;
+      });
+    }
+    if (dragging.current && dragMoved.current && dragStartSnapshot.current) {
+      pushHistory(dragStartSnapshot.current.nodes, dragStartSnapshot.current.edges);
+    }
+    dragging.current = null;
+    dragStartSnapshot.current = null;
+    dragMoved.current = false;
+    multiDragOffsets.current = {};
+  }, [pushHistory]);
+
+  // ── Canvas mousedown → start rubber-band (only fires on empty canvas, nodes stop propagation) ──
+  const handleCanvasMouseDown = useCallback((e) => {
+    if (mode !== "select") return;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    isSelBoxDragging.current = true;
+    selBoxStart.current = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    setSelBox({ x: selBoxStart.current.x, y: selBoxStart.current.y, w: 0, h: 0 });
+    setSelectedNode(null);
+    setSelectedEdge(null);
+  }, [mode]);
+
+  // ── Node click ────────────────────────────────────────────────────────
+  const handleNodeClick = useCallback((e, nodeId) => {
+    e.stopPropagation();
+
+    if (mode === "delete") {
+      setPendingDelete({ type: "node", id: nodeId });
+      return;
+    }
+
+    if (mode === "connect") {
+      if (!connectSource) {
+        setConnectSource(nodeId);
+      } else if (connectSource !== nodeId) {
+        const exists = edges.find(ed =>
+          ed.sources.length === 1 && ed.sources[0] === connectSource && ed.target === nodeId
+        );
+        if (!exists) {
+          pushHistory(nodes, edges);
+          setEdges(p => [...p, { id: uid(), sources: [connectSource], target: nodeId, kind: edgeKind }]);
+        }
+        setConnectSource(null);
+      } else {
+        setConnectSource(null);
+      }
+      return;
+    }
+
+    if (mode === "group-build") {
+      setGroupNodes(prev =>
+        prev.includes(nodeId) ? prev.filter(id => id !== nodeId) : [...prev, nodeId]
+      );
+      return;
+    }
+
+    if (mode === "group-target") {
+      if (!groupNodes.includes(nodeId)) {
+        const exists = edges.find(ed =>
+          ed.target === nodeId && ed.sources.length === groupNodes.length &&
+          groupNodes.every(id => ed.sources.includes(id))
+        );
+        if (!exists) {
+          pushHistory(nodes, edges);
+          setEdges(p => [...p, { id: uid(), sources: [...groupNodes], target: nodeId, kind: edgeKind }]);
+        }
+        setGroupNodes([]);
+        setMode("group-build");
+      }
+      return;
+    }
+
+    // If this node is already part of a multi-selection, keep it; don't collapse to single-select
+    if (selectedNodes.includes(nodeId) && selectedNodes.length > 1) return;
+    setSelectedNodes([]);
+    setSelectedNode(nodeId);
+    setSelectedEdge(null);
+  }, [mode, connectSource, groupNodes, edges, edgeKind, selectedNodes, pushHistory]);
+
+  const handleCanvasClick = () => {
+    if (suppressNextCanvasClick.current) { suppressNextCanvasClick.current = false; return; }
+    if (mode === "connect")      { setConnectSource(null); return; }
+    if (mode === "group-target") { setMode("group-build"); return; }
+    setSelectedNode(null);
+    setSelectedEdge(null);
+    setSelectedNodes([]);
+  };
+
+  const setModeClean = m => {
+    setMode(m);
+    setConnectSource(null);
+    setGroupNodes([]);
+    setSelectedNode(null);
+    setSelectedEdge(null);
+    setSelectedNodes([]);
+    setSelBox(null);
+  };
+
+  // ── Keyboard shortcuts ────────────────────────────────────────────────
+  useEffect(() => {
+    const onKey = (e) => {
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if ((e.metaKey || e.ctrlKey) && e.key === "z") { e.preventDefault(); undo(); return; }
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (selectedNode) setPendingDelete({ type: "node", id: selectedNode });
+        else if (selectedEdge) setPendingDelete({ type: "edge", id: selectedEdge });
+      }
+      if (e.key === "Escape") {
+        setPendingDelete(null);
+        setPendingClearAll(false);
+        setModeClean("select");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedNode, selectedEdge, undo]);
+
+  // ── Delete ────────────────────────────────────────────────────────────
+  const deleteSelected = () => {
+    if (selectedNode) setPendingDelete({ type: "node", id: selectedNode });
+    else if (selectedEdge) setPendingDelete({ type: "edge", id: selectedEdge });
+  };
+
+  const confirmDelete = () => {
+    if (!pendingDelete) return;
+    pushHistory(nodes, edges);
+    if (pendingDelete.type === "node") {
+      setNodes(p => p.filter(n => n.id !== pendingDelete.id));
+      setEdges(p => p.filter(e => !e.sources.includes(pendingDelete.id) && e.target !== pendingDelete.id));
+      if (selectedNode === pendingDelete.id) setSelectedNode(null);
+    } else {
+      setEdges(p => p.filter(e => e.id !== pendingDelete.id));
+      if (selectedEdge === pendingDelete.id) setSelectedEdge(null);
+    }
+    setPendingDelete(null);
+  };
+
+  const cancelDelete = () => setPendingDelete(null);
+
+  // ── Save / Load / Clear ───────────────────────────────────────────────
+  const saveJSON = () => {
+    const data = JSON.stringify({ version: 1, nodes, edges }, null, 2);
+    const blob = new Blob([data], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "argument-map.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  const loadJSON = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const data = JSON.parse(ev.target.result);
+        if (!Array.isArray(data.nodes) || !Array.isArray(data.edges))
+          throw new Error("Invalid file format.");
+        const maxId = [...data.nodes, ...data.edges]
+          .map(x => parseInt((x.id || "").replace(/\D/g, ""), 10))
+          .filter(n => !isNaN(n))
+          .reduce((a, b) => Math.max(a, b), 0);
+        _id = maxId + 1;
+        pushHistory(nodesRef.current, edgesRef.current);
+        setNodes(data.nodes);
+        setEdges(data.edges);
+        setModeClean("select");
+      } catch (err) {
+        alert("Could not load file: " + err.message);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  };
+
+  const clearAll = () => setPendingClearAll(true);
+  const confirmClearAll = () => {
+    pushHistory(nodes, edges);
+    setNodes([]);
+    setEdges([]);
+    setModeClean("select");
+    setPendingClearAll(false);
+  };
+  const cancelClearAll = () => setPendingClearAll(false);
+
+  // ── Export PNG ────────────────────────────────────────────────────────
+  const exportPNG = () => {
+    if (!canvasRef.current || nodes.length === 0 || exporting) return;
+    setExporting(true);
+    html2canvas(canvasRef.current, {
+      backgroundColor: "#f1f5f9", scale: 2, useCORS: true, logging: false,
+    }).then(c => {
+      const a = document.createElement("a");
+      a.href = c.toDataURL("image/png");
+      a.download = "argument-map.png";
+      a.click();
+      setExporting(false);
+    }).catch(() => setExporting(false));
+  };
+
+  // ── Status hint ───────────────────────────────────────────────────────
+  const getHint = () => {
+    if (mode === "connect") {
+      return connectSource ? "Now click the conclusion node" : "Click the premise node";
+    }
+    if (mode === "group-build")  return `Click premises to add to linked group (${groupNodes.length} selected) — then Done`;
+    if (mode === "group-target") return "Click the conclusion node to connect the linked premises";
+    if (mode === "delete")       return "Click any node or arrow to delete it";
+    if (selectedNodes.length > 1) return `${selectedNodes.length} nodes selected — drag any to move all · Escape to deselect`;
+    return `Drag empty area to box-select · drag nodes to reposition · double-click to edit${snapToGrid ? " · snap ⊞" : ""}`;
+  };
+
+  const modeColor = {
+    select: "#22c55e", connect: "#0ea5e9",
+    "group-build": "#f59e0b", "group-target": "#a855f7", delete: "#dc2626",
+  };
+
+  const TBtn = ({ m, label }) => (
+    <button
+      onClick={() => setModeClean(m)}
+      style={{
+        padding: "7px 15px", borderRadius: 7, border: "none", cursor: "pointer",
+        background: mode === m ? "#0f172a" : "#f1f5f9",
+        color:      mode === m ? "#fff"    : "#475569",
+        fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500,
+        transition: "all 0.15s",
+      }}
+    >{label}</button>
+  );
+
+  return (
+    <div
+      style={{
+        display: "flex", flexDirection: "column", height: "100vh",
+        background: "#f1f5f9", fontFamily: "'DM Sans', sans-serif",
+      }}
+      onMouseMove={handleMouseMove}
+      onMouseUp={handleMouseUp}
+    >
+
+      {/* ── Header ── */}
+      <div style={{
+        padding: "11px 20px", background: "#fff",
+        borderBottom: "1px solid #e2e8f0",
+        display: "flex", alignItems: "center", justifyContent: "space-between",
+      }}>
+        <span style={{
+          fontSize: 17, fontWeight: 700, color: "#0f172a",
+          fontFamily: "'Crimson Pro', serif", letterSpacing: "-0.02em",
+        }}>
+          Argument Mapper
+          <span style={{
+            fontSize: 8.5, background: "#3b82f6", color: "#fff",
+            borderRadius: 4, padding: "2px 6px",
+            fontFamily: "'DM Mono', monospace", fontWeight: 700,
+            letterSpacing: "0.1em", verticalAlign: "middle", marginLeft: 7,
+          }}>INSTRUCTOR</span>
+          <span style={{
+            fontSize: 11, color: "#cbd5e1", fontFamily: "'DM Mono', monospace",
+            fontWeight: 400, marginLeft: 10,
+          }}>
+            {nodes.length}n · {edges.length}e
+          </span>
+        </span>
+
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <TBtn m="select" label="Select" />
+
+          {/* ▸ Supports button */}
+          <button
+            onClick={() => { setModeClean("connect"); setEdgeKind("supports"); }}
+            style={{
+              padding: "7px 13px", borderRadius: 7, border: "none", cursor: "pointer",
+              background: mode === "connect" && edgeKind === "supports" ? "#0f172a" : "#f1f5f9",
+              color:      mode === "connect" && edgeKind === "supports" ? "#fff"    : "#475569",
+              fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500,
+              transition: "all 0.15s", display: "flex", alignItems: "center", gap: 6,
+            }}
+          >
+            <svg width={20} height={9} style={{ flexShrink: 0 }}>
+              <line x1={0} y1={4.5} x2={14} y2={4.5}
+                stroke={mode === "connect" && edgeKind === "supports" ? "#fff" : "#1e293b"}
+                strokeWidth={1.8} />
+              <polygon points="14,1.5 20,4.5 14,7.5"
+                fill={mode === "connect" && edgeKind === "supports" ? "#fff" : "#1e293b"} />
+            </svg>
+            Supports
+          </button>
+
+          {/* ▸ Objects to button */}
+          <button
+            onClick={() => { setModeClean("connect"); setEdgeKind("objects"); }}
+            style={{
+              padding: "7px 13px", borderRadius: 7, border: "none", cursor: "pointer",
+              background: mode === "connect" && edgeKind === "objects" ? "#dc2626" : "#f1f5f9",
+              color:      mode === "connect" && edgeKind === "objects" ? "#fff"    : "#dc2626",
+              fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500,
+              transition: "all 0.15s", display: "flex", alignItems: "center", gap: 6,
+            }}
+          >
+            <svg width={20} height={9} style={{ flexShrink: 0 }}>
+              <line x1={0} y1={4.5} x2={14} y2={4.5}
+                stroke={mode === "connect" && edgeKind === "objects" ? "#fff" : "#dc2626"}
+                strokeWidth={1.8} strokeDasharray="5,3" />
+              <polygon points="14,1.5 20,4.5 14,7.5"
+                fill={mode === "connect" && edgeKind === "objects" ? "#fff" : "#dc2626"} />
+            </svg>
+            Objects to
+          </button>
+
+          <TBtn m="group-build" label="Link"   />
+          <TBtn m="delete"      label="Delete" />
+
+          <div style={{ width: 1, height: 22, background: "#e2e8f0", marginLeft: 2 }} />
+
+          {/* ⊞ Snap-to-grid toggle */}
+          <button
+            onClick={() => setSnapToGrid(s => !s)}
+            title="Snap nodes to the dot-grid while dragging"
+            style={{
+              padding: "7px 12px", borderRadius: 7, border: "none", cursor: "pointer",
+              background: snapToGrid ? "#6366f1" : "#f1f5f9",
+              color:      snapToGrid ? "#fff"    : "#475569",
+              fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500,
+              transition: "all 0.15s", display: "flex", alignItems: "center", gap: 5,
+            }}
+          >
+            <svg width={12} height={12} style={{ flexShrink: 0 }}>
+              <circle cx={2}  cy={2}  r={1.5} fill={snapToGrid ? "rgba(255,255,255,0.85)" : "#6366f1"} />
+              <circle cx={10} cy={2}  r={1.5} fill={snapToGrid ? "rgba(255,255,255,0.85)" : "#6366f1"} />
+              <circle cx={2}  cy={10} r={1.5} fill={snapToGrid ? "rgba(255,255,255,0.85)" : "#6366f1"} />
+              <circle cx={10} cy={10} r={1.5} fill={snapToGrid ? "rgba(255,255,255,0.85)" : "#6366f1"} />
+            </svg>
+            Snap
+          </button>
+
+          <button onClick={undo} disabled={!canUndo} title="Undo (Ctrl+Z / Cmd+Z)"
+            style={{ padding: "7px 12px", borderRadius: 7, border: "none",
+              cursor: canUndo ? "pointer" : "default", background: "#f1f5f9",
+              color: canUndo ? "#475569" : "#cbd5e1",
+              fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500,
+              transition: "all 0.15s" }}>↩ Undo</button>
+
+          <div style={{ width: 1, height: 22, background: "#e2e8f0" }} />
+
+          <button
+            onClick={saveJSON}
+            disabled={nodes.length === 0}
+            title="Save map as JSON"
+            style={{
+              padding: "7px 13px", borderRadius: 7, border: "1px solid #e2e8f0",
+              background: "#fff", color: nodes.length === 0 ? "#94a3b8" : "#475569",
+              fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500,
+              cursor: nodes.length === 0 ? "default" : "pointer",
+            }}
+          >↓ Save</button>
+          <button
+            onClick={() => fileInputRef.current?.click()}
+            title="Load map from JSON"
+            style={{
+              padding: "7px 13px", borderRadius: 7, border: "1px solid #e2e8f0",
+              background: "#fff", color: "#475569",
+              fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500,
+              cursor: "pointer",
+            }}
+          >↑ Load</button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            style={{ display: "none" }}
+            onChange={loadJSON}
+          />
+          <button
+            onClick={clearAll}
+            disabled={nodes.length === 0}
+            title="Clear all nodes and arrows"
+            style={{
+              padding: "7px 13px", borderRadius: 7, border: "1px solid #e2e8f0",
+              background: "#fff", color: nodes.length === 0 ? "#94a3b8" : "#dc2626",
+              fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500,
+              cursor: nodes.length === 0 ? "default" : "pointer",
+            }}
+          >✕ Clear</button>
+
+          <div style={{ width: 1, height: 22, background: "#e2e8f0" }} />
+
+          <button
+            onClick={exportPNG}
+            disabled={exporting || nodes.length === 0}
+            style={{
+              padding: "7px 13px", borderRadius: 7, border: "1px solid #e2e8f0",
+              background: "#fff", color: exporting ? "#94a3b8" : "#475569",
+              fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500,
+              cursor: exporting ? "wait" : "pointer",
+            }}
+          >{exporting ? "Exporting…" : "↓ PNG"}</button>
+        </div>
+      </div>
+
+      {/* ── Body ── */}
+      <div style={{ display: "flex", flex: 1, overflow: "hidden" }}>
+
+        {/* ── Sidebar ── */}
+        <div style={{
+          width: 258, background: "#fff", borderRight: "1px solid #e2e8f0",
+          padding: "14px 13px", display: "flex", flexDirection: "column",
+          gap: 16, overflowY: "auto",
+        }}>
+
+          {/* Parse Passage */}
+          <ParsePassagePanel onAddClaims={addBatchNodes} />
+
+          {/* Add Claim */}
+          <div>
+            <div style={{
+              fontSize: 9, fontWeight: 700, letterSpacing: "0.12em",
+              textTransform: "uppercase", color: "#94a3b8",
+              fontFamily: "'DM Mono', monospace", marginBottom: 10,
+            }}>Add Claim</div>
+            <textarea
+              ref={textareaRef}
+              value={inputText}
+              onChange={e => setInputText(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); addNode(); } }}
+              placeholder="Type a claim…"
+              rows={3}
+              style={{
+                width: "100%", padding: "8px 10px", borderRadius: 7, marginBottom: 9,
+                border: "1.5px solid #e2e8f0", background: "#f8fafc",
+                fontFamily: "'Crimson Pro', Georgia, serif", fontSize: 14,
+                color: "#0f172a", resize: "vertical", outline: "none",
+                boxSizing: "border-box", lineHeight: 1.5,
+              }}
+            />
+            <button
+              onClick={addNode}
+              style={{
+                width: "100%", padding: "9px", borderRadius: 7, border: "none",
+                background: "#0f172a", color: "#fff",
+                fontFamily: "'DM Sans', sans-serif", fontSize: 13,
+                fontWeight: 600, cursor: "pointer",
+              }}
+            >+ Add</button>
+          </div>
+
+          {/* Group builder */}
+          {(mode === "group-build" || mode === "group-target") && (
+            <div>
+              <div style={{
+                fontSize: 9, fontWeight: 700, letterSpacing: "0.12em",
+                textTransform: "uppercase", color: "#94a3b8",
+                fontFamily: "'DM Mono', monospace", marginBottom: 10,
+              }}>Linked Premises</div>
+
+              {groupNodes.length === 0
+                ? <div style={{ fontSize: 12, color: "#94a3b8", lineHeight: 1.6 }}>
+                    Click premises on the canvas to add them to the linked group.
+                  </div>
+                : <div>
+                    {groupNodes.map(id => {
+                      const n = nodes.find(x => x.id === id);
+                      return n ? (
+                        <div key={id} style={{
+                          fontSize: 12, color: "#0369a1", background: "#f0f9ff",
+                          border: "1px solid #bae6fd", borderRadius: 6,
+                          padding: "5px 8px", marginBottom: 5,
+                          display: "flex", justifyContent: "space-between",
+                          alignItems: "flex-start", gap: 6,
+                          opacity: mode === "group-target" ? 0.6 : 1,
+                        }}>
+                          <span style={{ fontFamily: "'Crimson Pro', serif", fontSize: 12.5, lineHeight: 1.4 }}>
+                            {n.text.slice(0, 40)}{n.text.length > 40 ? "…" : ""}
+                          </span>
+                          {mode === "group-build" && (
+                            <button
+                              onClick={() => setGroupNodes(p => p.filter(x => x !== id))}
+                              style={{
+                                background: "none", border: "none", cursor: "pointer",
+                                color: "#94a3b8", padding: 0, fontSize: 13, lineHeight: 1, flexShrink: 0,
+                              }}
+                            >✕</button>
+                          )}
+                        </div>
+                      ) : null;
+                    })}
+
+                    {mode === "group-build" && (
+                      <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                        {groupNodes.length >= 2 && (
+                          <button
+                            onClick={() => setMode("group-target")}
+                            style={{
+                              flex: 1, padding: "8px", borderRadius: 7, border: "none",
+                              background: "#0f172a", color: "#fff",
+                              fontFamily: "'DM Sans', sans-serif", fontSize: 13,
+                              fontWeight: 600, cursor: "pointer",
+                            }}
+                          >Done →</button>
+                        )}
+                        <button
+                          onClick={() => setGroupNodes([])}
+                          style={{
+                            flex: groupNodes.length >= 2 ? "none" : 1,
+                            padding: "8px 10px", borderRadius: 7,
+                            border: "1px solid #e2e8f0", background: "#fff",
+                            color: "#94a3b8", fontFamily: "'DM Sans', sans-serif",
+                            fontSize: 12, cursor: "pointer",
+                          }}
+                        >Clear</button>
+                      </div>
+                    )}
+
+                    {mode === "group-target" && (
+                      <div style={{
+                        marginTop: 6, padding: "8px 10px", borderRadius: 7,
+                        background: "#faf5ff", border: "1px solid #d8b4fe",
+                        fontSize: 12, color: "#6b21a8",
+                      }}>
+                        Click the conclusion node on the canvas to connect these linked premises.
+                      </div>
+                    )}
+                  </div>
+              }
+            </div>
+          )}
+
+          {/* Connect source reminder */}
+          {mode === "connect" && connectSource && (() => {
+            const n = nodes.find(x => x.id === connectSource);
+            return n ? (
+              <div>
+                <div style={{
+                  fontSize: 9, fontWeight: 700, letterSpacing: "0.12em",
+                  textTransform: "uppercase", color: "#94a3b8",
+                  fontFamily: "'DM Mono', monospace", marginBottom: 8,
+                }}>From</div>
+                <div style={{
+                  padding: "8px 10px", borderRadius: 7, background: "#f0f9ff",
+                  border: "1px solid #bae6fd", fontSize: 12.5,
+                  color: "#0369a1", fontFamily: "'Crimson Pro', serif", lineHeight: 1.4,
+                }}>
+                  {n.text}
+                </div>
+              </div>
+            ) : null;
+          })()}
+
+          {/* Selected node info */}
+          {selectedNode && mode === "select" && (() => {
+            const n = nodes.find(x => x.id === selectedNode);
+            if (!n) return null;
+            return (
+              <div>
+                <div style={{
+                  fontSize: 9, fontWeight: 700, letterSpacing: "0.12em",
+                  textTransform: "uppercase", color: "#94a3b8",
+                  fontFamily: "'DM Mono', monospace", marginBottom: 10,
+                }}>Selected</div>
+                <div style={{
+                  padding: "9px 11px", borderRadius: 8,
+                  background: "#f8fafc", border: "1.5px solid #e2e8f0", marginBottom: 8,
+                }}>
+                  {roleMap[n.id] === "Conclusion" && (
+                    <div style={{
+                      fontSize: 8.5, fontWeight: 700, color: "#94a3b8",
+                      textTransform: "uppercase", fontFamily: "'DM Mono', monospace",
+                      marginBottom: 4, letterSpacing: "0.12em",
+                    }}>Conclusion</div>
+                  )}
+                  <div style={{
+                    fontSize: 12.5, color: "#0f172a",
+                    fontFamily: "'Crimson Pro', serif", lineHeight: 1.4,
+                  }}>{n.text}</div>
+                </div>
+                <button
+                  onClick={deleteSelected}
+                  style={{
+                    width: "100%", padding: "7px", borderRadius: 7,
+                    border: "1px solid #fca5a5", background: "#fff",
+                    color: "#dc2626", fontFamily: "'DM Sans', sans-serif",
+                    fontSize: 12, fontWeight: 500, cursor: "pointer",
+                  }}
+                >Delete Node</button>
+              </div>
+            );
+          })()}
+
+          {/* Legend */}
+          <div style={{ marginTop: "auto", paddingTop: 12, borderTop: "1px solid #f1f5f9" }}>
+            <div style={{
+              fontSize: 9, fontWeight: 700, letterSpacing: "0.12em",
+              textTransform: "uppercase", color: "#94a3b8",
+              fontFamily: "'DM Mono', monospace", marginBottom: 10,
+            }}>How it works</div>
+
+            {[
+              ["Premise",       "sends an arrow, receives none"],
+              ["Conclusion",    "receives arrows, sends none"],
+              ["Subconclusion", "both sends and receives"],
+            ].map(([role, desc]) => (
+              <div key={role} style={{ marginBottom: 8 }}>
+                <div style={{
+                  fontSize: 10, fontWeight: 700, color: "#475569",
+                  fontFamily: "'DM Mono', monospace", letterSpacing: "0.08em",
+                  textTransform: "uppercase",
+                }}>{role}</div>
+                <div style={{ fontSize: 11, color: "#94a3b8", lineHeight: 1.5 }}>{desc}</div>
+              </div>
+            ))}
+
+            <div style={{ height: 1, background: "#f1f5f9", margin: "10px 0" }} />
+
+            {Object.entries(EDGE_KINDS).map(([k, v]) => (
+              <div key={k} style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+                <svg width={28} height={10}>
+                  <line x1={0} y1={5} x2={22} y2={5} stroke={v.stroke} strokeWidth={1.8}
+                    strokeDasharray={v.dash === "none" ? "" : v.dash} />
+                  <polygon points="22,2 28,5 22,8" fill={v.arrowFill} />
+                </svg>
+                <span style={{ fontSize: 11, color: v.stroke }}>{v.label}</span>
+              </div>
+            ))}
+
+            <div style={{ height: 1, background: "#f1f5f9", margin: "10px 0" }} />
+            <div style={{ fontSize: 10.5, color: "#94a3b8", lineHeight: 1.6 }}>
+              Double-click any node to edit its text inline.
+            </div>
+          </div>
+        </div>
+
+        {/* ── Canvas area ── */}
+        <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}>
+
+          {/* Status bar */}
+          <div style={{
+            padding: "5px 18px", background: "#f8fafc",
+            borderBottom: "1px solid #e8edf2",
+            fontSize: 11.5, color: "#64748b", fontFamily: "'DM Mono', monospace",
+            display: "flex", alignItems: "center", gap: 8,
+          }}>
+            <span style={{
+              width: 7, height: 7, borderRadius: "50%",
+              display: "inline-block", flexShrink: 0,
+              background: modeColor[mode] || "#94a3b8",
+            }} />
+            {getHint()}
+          </div>
+
+          {/* Canvas */}
+          <div
+            ref={canvasRef}
+            onClick={handleCanvasClick}
+            onMouseDown={handleCanvasMouseDown}
+            style={{
+              flex: 1, position: "relative", overflow: "hidden",
+              backgroundImage: "radial-gradient(circle, #c8d3df 1px, transparent 1px)",
+              backgroundSize: "28px 28px",
+              cursor: mode === "delete"       ? "not-allowed"
+                    : mode === "group-target" ? "crosshair"
+                    : mode !== "select"       ? "crosshair"
+                    :                           "default",
+            }}
+          >
+            {/* SVG layer */}
+            <svg style={{
+              position: "absolute", inset: 0, width: "100%", height: "100%",
+              pointerEvents: "all", overflow: "visible",
+            }}>
+              <defs>
+                {Object.entries(EDGE_KINDS).map(([k, v]) => (
+                  <marker key={k} id={`arr-${k}`} markerWidth={10} markerHeight={9} refX={9} refY={4} orient="auto">
+                    <path d="M0,0 L0,8 L9,4 z" fill={v.arrowFill} />
+                  </marker>
+                ))}
+                <marker id="arr-supports-sel" markerWidth={10} markerHeight={9} refX={9} refY={4} orient="auto">
+                  <path d="M0,0 L0,8 L9,4 z" fill="#f59e0b" />
+                </marker>
+                <marker id="arr-objects-sel" markerWidth={10} markerHeight={9} refX={9} refY={4} orient="auto">
+                  <path d="M0,0 L0,8 L9,4 z" fill="#f59e0b" />
+                </marker>
+              </defs>
+
+              {/* Click-through background */}
+              <rect x="-9999" y="-9999" width="99999" height="99999" fill="transparent"
+                style={{ pointerEvents: "all" }}
+                onClick={e => { e.stopPropagation(); handleCanvasClick(); }}
+              />
+
+              {/* Group bracket preview */}
+              {(mode === "group-build" || mode === "group-target") && groupNodes.length >= 2 && (() => {
+                const bbox = groupBBox(groupNodes, nodes);
+                if (!bbox) return null;
+                const { x: bx, y: by, w: bw, h: bh } = bbox;
+                const rx = 10, armH = bh * 0.4;
+                const pp = [
+                  `M ${bx} ${by + armH}`, `L ${bx} ${by + rx}`,
+                  `Q ${bx} ${by} ${bx + rx} ${by}`,
+                  `L ${bx + bw - rx} ${by}`,
+                  `Q ${bx + bw} ${by} ${bx + bw} ${by + rx}`,
+                  `L ${bx + bw} ${by + armH}`,
+                ].join(" ");
+                return (
+                  <path d={pp} fill="none"
+                    stroke={mode === "group-target" ? "#a855f7" : "#f59e0b"}
+                    strokeWidth={1.8} strokeDasharray="6,3" strokeLinecap="round"
+                    style={{ pointerEvents: "none" }} />
+                );
+              })()}
+
+              {/* Rubber-band selection rect */}
+              {selBox && selBox.w > 2 && selBox.h > 2 && (
+                <rect
+                  x={selBox.x} y={selBox.y} width={selBox.w} height={selBox.h}
+                  fill="rgba(99,102,241,0.07)" stroke="#6366f1" strokeWidth={1.5}
+                  strokeDasharray="5,3" rx={4}
+                  style={{ pointerEvents: "none" }}
+                />
+              )}
+
+              {/* Edges */}
+              {edges.map(edge => (
+                <EdgeSVG
+                  key={edge.id} edge={edge} nodes={nodes}
+                  selected={selectedEdge === edge.id}
+                  onClick={e => {
+                    e.stopPropagation();
+                    if (mode === "delete") { setPendingDelete({ type: "edge", id: edge.id }); }
+                    else { setSelectedEdge(edge.id); setSelectedNode(null); }
+                  }}
+                />
+              ))}
+
+              {/* Connect source ring */}
+              {mode === "connect" && connectSource && (() => {
+                const n = nodes.find(x => x.id === connectSource);
+                if (!n) return null;
+                return (
+                  <rect x={n.x - 5} y={n.y - 5} width={NODE_W + 10} height={NODE_H + 10}
+                    rx={14} fill="none" stroke="#0ea5e9" strokeWidth={2}
+                    strokeDasharray="5,3" style={{ pointerEvents: "none" }} />
+                );
+              })()}
+            </svg>
+
+            {/* Node cards */}
+            {nodes.map(node => (
+              <NodeCard
+                key={node.id} node={node}
+                role={roleMap[node.id]}
+                selected={selectedNode === node.id || selectedNodes.includes(node.id)}
+                inGroup={groupNodes.includes(node.id)}
+                isTarget={mode === "group-target" && !groupNodes.includes(node.id)}
+                onMouseDown={e => handleNodeMouseDown(e, node.id)}
+                onClick={e => handleNodeClick(e, node.id)}
+                onEdit={newText => editNode(node.id, newText)}
+              />
+            ))}
+
+            {/* Delete confirmation modal */}
+            {pendingDelete && (() => {
+              const isNode = pendingDelete.type === "node";
+              const node   = isNode ? nodes.find(n => n.id === pendingDelete.id) : null;
+              const label  = isNode
+                ? `"${node?.text ? node.text.slice(0, 48) + (node.text.length > 48 ? "…" : "") : ""}"`
+                : "this arrow";
+              return (
+                <div
+                  style={{
+                    position: "absolute", inset: 0, display: "flex",
+                    alignItems: "center", justifyContent: "center",
+                    background: "rgba(15,23,42,0.25)", zIndex: 200,
+                  }}
+                  onClick={cancelDelete}
+                >
+                  <div
+                    onClick={e => e.stopPropagation()}
+                    style={{
+                      background: "#fff", borderRadius: 12, padding: "24px 28px",
+                      boxShadow: "0 8px 32px rgba(0,0,0,0.18)",
+                      maxWidth: 340, width: "90%",
+                      fontFamily: "'DM Sans', sans-serif",
+                    }}
+                  >
+                    <div style={{ fontSize: 15, fontWeight: 700, color: "#0f172a", marginBottom: 8 }}>
+                      Delete {isNode ? "node" : "arrow"}?
+                    </div>
+                    <div style={{
+                      fontSize: 13, color: "#64748b", lineHeight: 1.55,
+                      marginBottom: 20, fontFamily: "'Crimson Pro', serif",
+                    }}>
+                      {isNode
+                        ? `Remove ${label} and all its connected arrows?`
+                        : "Remove this arrow from the diagram?"}
+                    </div>
+                    <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                      <button
+                        onClick={cancelDelete}
+                        style={{
+                          padding: "8px 16px", borderRadius: 7,
+                          border: "1px solid #e2e8f0", background: "#fff",
+                          color: "#475569", fontSize: 13, fontWeight: 500,
+                          cursor: "pointer", fontFamily: "'DM Sans', sans-serif",
+                        }}
+                      >Cancel</button>
+                      <button
+                        onClick={confirmDelete}
+                        style={{
+                          padding: "8px 16px", borderRadius: 7, border: "none",
+                          background: "#dc2626", color: "#fff",
+                          fontSize: 13, fontWeight: 600,
+                          cursor: "pointer", fontFamily: "'DM Sans', sans-serif",
+                        }}
+                      >Delete</button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Clear All confirmation modal */}
+            {pendingClearAll && (
+              <div
+                style={{
+                  position: "absolute", inset: 0, display: "flex",
+                  alignItems: "center", justifyContent: "center",
+                  background: "rgba(15,23,42,0.25)", zIndex: 200,
+                }}
+                onClick={cancelClearAll}
+              >
+                <div
+                  onClick={e => e.stopPropagation()}
+                  style={{
+                    background: "#fff", borderRadius: 12, padding: "24px 28px",
+                    boxShadow: "0 8px 32px rgba(0,0,0,0.18)",
+                    maxWidth: 340, width: "90%",
+                    fontFamily: "'DM Sans', sans-serif",
+                  }}
+                >
+                  <div style={{ fontSize: 15, fontWeight: 700, color: "#0f172a", marginBottom: 8 }}>
+                    Clear everything?
+                  </div>
+                  <div style={{
+                    fontSize: 13, color: "#64748b", lineHeight: 1.55,
+                    marginBottom: 20, fontFamily: "'Crimson Pro', serif",
+                  }}>
+                    This will remove all {nodes.length} node{nodes.length !== 1 ? "s" : ""} and {edges.length} arrow{edges.length !== 1 ? "s" : ""}. Consider saving first.
+                  </div>
+                  <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                    <button
+                      onClick={cancelClearAll}
+                      style={{
+                        padding: "8px 16px", borderRadius: 7,
+                        border: "1px solid #e2e8f0", background: "#fff",
+                        color: "#475569", fontSize: 13, fontWeight: 500,
+                        cursor: "pointer", fontFamily: "'DM Sans', sans-serif",
+                      }}
+                    >Cancel</button>
+                    <button
+                      onClick={confirmClearAll}
+                      style={{
+                        padding: "8px 16px", borderRadius: 7, border: "none",
+                        background: "#dc2626", color: "#fff",
+                        fontSize: 13, fontWeight: 600,
+                        cursor: "pointer", fontFamily: "'DM Sans', sans-serif",
+                      }}
+                    >Clear All</button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Empty state */}
+            {nodes.length === 0 && (
+              <div style={{
+                position: "absolute", inset: 0, display: "flex",
+                alignItems: "center", justifyContent: "center",
+                flexDirection: "column", gap: 10, pointerEvents: "none",
+              }}>
+                <div style={{ fontSize: 34 }}>🗺</div>
+                <div style={{ fontSize: 15, color: "#94a3b8", fontFamily: "'Crimson Pro', serif" }}>
+                  Paste a passage to extract claims, or add one manually
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<ArgumentMapper />);
+</script>
+</body>
+</html>
